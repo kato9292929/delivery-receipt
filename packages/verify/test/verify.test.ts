@@ -161,12 +161,22 @@ test("fetchWellKnown + refetch map statuses to reasons", async () => {
   const doc = await fetchWellKnown("https://seller.example", { fetch: fakeFetch });
   assert.equal(doc.keys[0].key_id, "k1");
 
-  const args = { url: "https://seller.example/api/report", paymentHeaders: { "PAYMENT-SIGNATURE": "abc" }, paymentId, fetch: fakeFetch };
+  const signed: Uint8Array[] = [];
+  const signProof = async (m: Uint8Array) => (signed.push(m), "proofsig");
+  const args = { url: "https://seller.example/api/report", paymentHeaders: { "PAYMENT-SIGNATURE": "abc" }, paymentId, fetch: fakeFetch, signProof, now: () => 1_800_000_000_000 };
   const ok = await refetch(args);
   assert.equal(ok.ok, true);
   assert.equal(ok.ok && Buffer.from(ok.body).toString(), "paid content");
   assert.equal(seen[0]["payment-signature"], "abc");
   assert.equal(seen[0]["x-payment-refetch"], paymentId);
+  // The proof: base64url JSON { ts, sig } over the four-line message.
+  assert.deepEqual(JSON.parse(Buffer.from(seen[0]["x-payment-refetch-proof"], "base64url").toString()), { ts: 1_800_000_000, sig: "proofsig" });
+  assert.equal(Buffer.from(signed[0]).toString(), `x402-refetch-v1\n${paymentId}\nhttps://seller.example/api/report\n1800000000`);
+  // Without signProof nothing is sent.
+  const before = seen.length;
+  const noProof = await refetch({ ...args, signProof: undefined as never });
+  assert.equal(noProof.ok, false);
+  assert.equal(seen.length, before);
 
   mode = 410;
   assert.equal((await refetch(args) as { reason: string }).reason, "refetch_expired");

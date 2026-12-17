@@ -94,7 +94,8 @@ Solana の買い手は、自分の送ったトランザクションの手数料�
     { "key_id": "2026-04", "alg": "Ed25519", "public_key": "…", "revoked_at": "2026-10-01T00:00:00Z" }
   ],
   "refetch_window_s": 604800,
-  "refetch_header": "X-Payment-Refetch"
+  "refetch_header": "X-Payment-Refetch",
+  "refetch_proof_header": "X-Payment-Refetch-Proof"
 }
 ```
 
@@ -104,6 +105,7 @@ Solana の買い手は、自分の送ったトランザクションの手数料�
   `issued_at >= revoked_at` のレシートは `receipt_key_unknown` として扱う。
 - `refetch_window_s`: 86400 以上でなければならない (MUST)。既定値 604800（7 日）。
 - `refetch_header`: 常に `"X-Payment-Refetch"`。
+- `refetch_proof_header`（0.2.0 から）: 常に `"X-Payment-Refetch-Proof"`（§5.4）。
 
 鍵のローテーション: 新しい鍵を `keys` の先頭に追加し、古い鍵は（漏洩時は `revoked_at` を付けて）残す。
 漏洩していない古い鍵は `revoked_at` なしで残してよい。
@@ -111,12 +113,14 @@ Solana の買い手は、自分の送ったトランザクションの手数料�
 ## 5. 再取得 (refetch)
 
 買い手は、最初のリクエストで送った **元の支払いヘッダ**（`PAYMENT-SIGNATURE` または `X-PAYMENT`）を
-そのまま再送し、さらに `X-Payment-Refetch: {payment_id}` を付けて同じ URL に GET する。
+そのまま再送し、さらに `X-Payment-Refetch: {payment_id}` と、支払ったウォレットの鍵で新しく署名した
+`X-Payment-Refetch-Proof`（§5.4）を付けて同じ URL に GET する。
 
 ```http
 GET /api/report HTTP/1.1
 PAYMENT-SIGNATURE: eyJ4NDAyVmVyc2lvbiI6Mi…
 X-Payment-Refetch: 0x5f…
+X-Payment-Refetch-Proof: eyJ0cyI6MTc5NzM2…
 ```
 
 売り手は `X-Payment-Refetch` があるリクエストを、**/verify も /settle も実行せず** に処理しなければならない (MUST)。
@@ -128,7 +132,10 @@ X-Payment-Refetch: 0x5f…
 
 | 条件 | 応答 |
 | --- | --- |
-| 支払いヘッダが無い・壊れている、または支払いヘッダの署名者が payment_id（または配送記録）と一致しない | **402** `{"error":"refetch_refused"}` |
+| 支払いヘッダが無い・壊れている | **402** `{"error":"refetch_refused"}` |
+| Proof が無い・壊れている・時刻が ±300 秒の外（§5.4） | **402** `{"error":"refetch_refused","detail":"proof_missing" / "proof_malformed" / "proof_expired"}` |
+| 支払いヘッダの署名者が payment_id（または配送記録）と一致しない | **402** `{"error":"refetch_refused"}` |
+| Proof の署名者が、配送記録またはオンチェーン経路で見つけた買い手のアドレスでない | **402** `{"error":"refetch_refused","detail":"proof_signer_mismatch"}` |
 | 配送記録があり、window 内 | **200**、保存済みの本文、`delivery:"refetch"` のレシート |
 | 配送記録はあるが window 外 | **410** `{"error":"refetch_expired"}` |
 | 配送記録は無いが、オンチェーンで決済済み（window 内） | ハンドラを呼んで本文を生成し **200**（`delivery:"refetch"`）、配送記録を作成する |
@@ -152,10 +159,36 @@ X-Payment-Refetch: 0x5f…
 
 **Solana (exact scheme)**
 
-1. 支払いヘッダの `payload.transaction`（base64 のワイヤ形式トランザクション）には、買い手自身の署名が含まれている（手数料支払者の枠は空）。
-   売り手は存在する各署名をメッセージバイト列に対して Ed25519 検証し、正しい署名を **支払者署名** とする。1 つも無ければ 402。
-2. 記録経路では、支払者署名が記録の `payer` と一致しなければならない。
-3. オンチェーン経路では、署名 `payment_id` のオンチェーントランザクションの `signatures` に支払者署名が含まれ、かつ `payTo` へ送金されていなければならない（§7）。
+1. 支払いヘッダの `payload.transaction`（base64 のワイヤ形式トランザクション）に入っている各署名を、メッセージバイト列に対して Ed25519 検証する。
+   1 つでも不正なら 402。手数料支払者（最初の署名者）以外で署名が入っている署名者を **買い手候補**（アドレスと署名の組）とする。1 つも無ければ 402。
+2. 記録経路では、記録の `payer`（買い手のアドレス）が買い手候補のアドレスのどれかと一致しなければならない。
+   0.1.x が書いた記録（`payer` が買い手の署名の base58）は、`payer` がいずれかの候補の署名と一致すれば、その候補のアドレスを買い手とみなす。
+3. オンチェーン経路では、署名 `payment_id` のオンチェーントランザクションの `signatures` に買い手候補の署名が含まれ、かつ `payTo` へ送金されていなければならない（§7）。
+
+支払いヘッダは決済後にチェーン上から誰でも組み立て直せる（Solana は確定済みトランザクションをワイヤ形式に戻せば `payload.transaction` になり、EVM は `transferWithAuthorization` の calldata に from・to・value・validAfter・validBefore・nonce・v・r・s がすべて載る）。
+そのため署名者の一致だけでは買い手本人とは言えず、§5.4 の Proof を必ず確かめる。
+
+### 5.4 Proof（`X-Payment-Refetch-Proof`、0.2.0 から必須）
+
+再取得のたびに、買い手は支払ったウォレットの鍵で次のメッセージに署名し、`X-Payment-Refetch-Proof` に入れる。
+チェーンに載らない署名なので、第三者は作れない。
+
+- ヘッダの値: base64url（パディングなし）の JSON `{ "ts": <unix 秒>, "sig": "<署名>" }`。
+- 署名するメッセージ: 次の 4 行を `\n` でつないだ UTF-8（末尾に改行なし）。
+
+```
+x402-refetch-v1
+<payment_id>
+<resource（レシートの resource と同じ完全な URL）>
+<ts>
+```
+
+- `payment_id` は `X-Payment-Refetch` に入れた値そのもの。
+- Solana: Ed25519 のメッセージ署名（Phantom の `signMessage` と同じ形。トランザクションへの署名ではない）。`sig` は base58。検証する公開鍵は買い手のアドレス。
+- EVM: EIP-191（`personal_sign`）。`sig` は 0x 付きの 16 進。復元したアドレスが買い手（`authorization.from`）と一致しなければならない。
+- `ts` は売り手の時刻から ±300 秒以内でなければならない。外なら `proof_expired`。
+- 理由は `detail` に `proof_missing` / `proof_malformed` / `proof_signer_mismatch` / `proof_expired` で返す。
+- オンチェーン経路でも同じ Proof を要求し、オンチェーンで見つかった買い手候補のアドレスで検証する。
 
 ### 5.3 window
 
@@ -215,7 +248,8 @@ RPC URL は設定値、または環境変数 `SOLANA_RPC_URL` / `BASE_RPC_URL`�
 | 6 | `sha256(body) == body_sha256` かつ長さ一致 | `receipt_hash_mismatch` |
 | 7 | `expect.payment_id` / `expect.resource` と一致 | `receipt_bad_signature`（`detail` に理由） |
 
-`refetch({url, paymentHeaders, paymentId, wellKnown?, fetch?})` は再取得を行い、
+`refetch({url, paymentHeaders, paymentId, signProof, resource?, wellKnown?, fetch?})` は再取得を行い、
+`signProof(message)` で §5.4 の Proof を作って `X-Payment-Refetch-Proof` に入れる（必須。無ければ何も送らず `refetch_refused`）。
 410 → `refetch_expired`、それ以外の非 200（402 を含む）→ `refetch_refused`、200 ならレシートを検証して
 上表の理由のいずれか、または `{ok:true, body, receipt}` を返す。
 
@@ -229,7 +263,8 @@ RPC URL は設定値、または環境変数 `SOLANA_RPC_URL` / `BASE_RPC_URL`�
 ## 10. セキュリティ上の考慮
 
 - **再取得は支払いの証明ではない**: 支払いヘッダは一度 settle された認可の再提示にすぎない。売り手は記録またはオンチェーンの事実と、ヘッダの署名者の一致を確認して初めて本文を返す。
-- **第三者による再取得**: 支払いヘッダを盗んだ者は本文を再取得できる（同じヘッダで元のリクエストも送れるため、x402 自体と同じ脅威モデル）。支払いヘッダは秘密として扱うこと。
+- **第三者による再取得**: 支払いヘッダは決済後にチェーン上から組み立て直せるため、それだけでは本人の証明にならない。
+  0.1.x の再取得は、確定済みの取引（または calldata）を持つ第三者に本文を返していた。0.2.0 は §5.4 の Proof（買い手の鍵による新しい署名）を必須にして、これを防ぐ。
 - **他人の payment_id の流用**: EVM では nonce と署名者の両方が一致しないと拒否され、Solana では支払者署名の Ed25519 検証と記録／オンチェーン照合で拒否される。
 - **リソースの取り違え**: 記録の `resource` と `network` が一致しない再取得は 402。
 - **キャッシュ**: 再取得応答は `Cache-Control: private, no-store`。

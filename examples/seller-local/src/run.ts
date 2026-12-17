@@ -30,7 +30,7 @@ export async function scenarioCutAfterSettle(s: LocalSeller): Promise<ScenarioRe
     firstAttempt = `network error (${(e as Error).message})`;
   }
   s.setMode("normal");
-  const result = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId: nonce });
+  const result = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId: nonce, signProof: (m) => buyer.signMessage({ message: { raw: m } }) });
   return { firstAttempt, refetch: result, settleCalls: s.facilitator.settleCalls - before };
 }
 
@@ -45,7 +45,7 @@ export async function scenario402BeforeSettle(s: LocalSeller): Promise<ScenarioR
   const firstAttempt = `HTTP ${r.status} ${await r.text()}`;
   await s.facilitator.idle(); // the transfer lands on chain
   s.setMode("normal");
-  const result = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId: nonce });
+  const result = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId: nonce, signProof: (m) => buyer.signMessage({ message: { raw: m } }) });
   return { firstAttempt, refetch: result, settleCalls: s.facilitator.settleCalls - before };
 }
 

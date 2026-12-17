@@ -15,7 +15,8 @@ const EXPECTED = JSON.stringify({
 test("normal purchase returns a receipt that verifies", async () => {
   const s = await startLocalSeller();
   try {
-    const { header, nonce } = await buildPaymentHeader(privateKeyToAccount(generatePrivateKey()));
+    const buyer = privateKeyToAccount(generatePrivateKey());
+    const { header, nonce } = await buildPaymentHeader(buyer);
     const r = await fetch(s.url, { headers: { "PAYMENT-SIGNATURE": header } });
     assert.equal(r.status, 200);
     const body = new Uint8Array(await r.arrayBuffer());
@@ -26,7 +27,7 @@ test("normal purchase returns a receipt that verifies", async () => {
     const replay = await fetch(s.url, { headers: { "PAYMENT-SIGNATURE": header } });
     assert.equal(replay.status, 402);
     // ...but refetch works and does not settle again.
-    const again = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId: nonce });
+    const again = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId: nonce, signProof: (m) => buyer.signMessage({ message: { raw: m } }) });
     assert.equal(again.ok, true);
     assert.equal(s.facilitator.settleCalls, 1);
   } finally {
@@ -72,8 +73,9 @@ test("scenario 2: 402 without waiting for /settle, settled on chain -> refetch v
 test("refetch for an unpaid payment header is refused (402)", async () => {
   const s = await startLocalSeller();
   try {
-    const { header, nonce } = await buildPaymentHeader(privateKeyToAccount(generatePrivateKey()));
-    const r = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId: nonce });
+    const unpaid = privateKeyToAccount(generatePrivateKey());
+    const { header, nonce } = await buildPaymentHeader(unpaid);
+    const r = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId: nonce, signProof: (m) => unpaid.signMessage({ message: { raw: m } }) });
     assert.equal(r.ok, false);
     assert.equal(!r.ok && r.reason, "refetch_refused");
     assert.equal(s.facilitator.settleCalls, 0);

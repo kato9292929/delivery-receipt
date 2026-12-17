@@ -48,7 +48,20 @@ export const GET = withDeliveryReceipts(seller, {
 
 ```ts
 import { refetch } from "@x402jp/delivery-receipt-verify";
-const r = await refetch({ url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId });
+import bs58 from "bs58";
+
+// 支払ったウォレットの鍵で、再取得のたびに新しく署名する（X-Payment-Refetch-Proof）。
+// Solana（Phantom など）: メッセージ署名を base58 で返す。
+const signProof = async (message: Uint8Array) => bs58.encode((await window.phantom.solana.signMessage(message)).signature);
+// EVM（viem）: const signProof = (message: Uint8Array) => account.signMessage({ message: { raw: message } });
+
+const r = await refetch({
+  url,
+  paymentHeaders: { "PAYMENT-SIGNATURE": header },
+  paymentId,
+  signProof,
+  resource: receipt.resource, // 初回のレシートの resource（クエリなしの URL のことが多い）
+});
 if (r.ok) use(r.body); else console.log(r.reason); // refetch_expired / refetch_refused / receipt_*
 ```
 

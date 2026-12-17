@@ -3,7 +3,11 @@ import {
   MIN_REFETCH_WINDOW_S,
   RECEIPT_HEADER,
   REFETCH_HEADER,
+  REFETCH_PROOF_HEADER,
+  REFETCH_PROOF_MAX_SKEW_S,
+  decodeRefetchProof,
   encodeReceipt,
+  refetchProofMessage,
   sha256Hex,
   type Delivery,
   type Receipt,
@@ -20,7 +24,9 @@ import {
   isEvmNetwork,
   isSolanaNetwork,
   normalizeNetwork,
-  solanaPayerSignatures,
+  solanaPayerSigners,
+  verifyEvmMessage,
+  verifySolanaMessage,
 } from "./payment.js";
 import type {
   ChainVerifier,
@@ -92,6 +98,8 @@ export interface RefetchRequest {
   paymentHeader: string | null;
   /** Value of X-Payment-Refetch. */
   paymentId: string;
+  /** Value of X-Payment-Refetch-Proof (required from 0.2.0). */
+  proof?: string | null;
   resource: string;
   requirement: PaymentRequirement;
   /** Calls the real handler (without payment) for the chain path. */
@@ -179,11 +187,11 @@ export function createReceiptSeller(opts: ReceiptSellerOptions): ReceiptSeller {
     let payer: string;
     if (isSolanaNetwork(network)) {
       if (typeof input.settle.transaction !== "string" || !input.settle.transaction) return null;
-      const sigs = solanaPayerSignatures(p);
-      if (sigs.length === 0) return null;
+      const signers = solanaPayerSigners(p);
+      if (signers.length === 0) return null;
       paymentId = input.settle.transaction;
-      // The fee payer (facilitator) slot is empty in the buyer's tx, so the present signature is the payer's.
-      payer = sigs[0];
+      // The buyer's address (the signer that is not the fee payer). Refetches must prove its key.
+      payer = signers[0].address;
     } else if (isEvmNetwork(network)) {
       const got = getEvmAuthorization(p);
       if (!got) return null;
@@ -255,27 +263,42 @@ export function createReceiptSeller(opts: ReceiptSellerOptions): ReceiptSeller {
     const p = decodePaymentHeader(input.paymentHeader);
     if (!p) return refused("payment header missing or malformed");
 
+    // 0. A fresh proof signed by the paying wallet. The payment header alone is public once settled.
+    if (!input.proof) return refused("proof_missing");
+    const proof = decodeRefetchProof(input.proof);
+    if (!proof) return refused("proof_malformed");
+    if (Math.abs(Math.floor(now().getTime() / 1000) - proof.ts) > REFETCH_PROOF_MAX_SKEW_S) return refused("proof_expired");
+    const message = refetchProofMessage({ paymentId, resource, ts: proof.ts });
+    const proofSignedBy = async (address: string): Promise<boolean> =>
+      isEvmNetwork(network) ? verifyEvmMessage(address, message, proof.sig) : verifySolanaMessage(address, message, proof.sig);
+
     // 1. The payment header must belong to the signer of payment_id.
-    let candidates: string[];
+    //    Solana: candidate buyers (address + their signature in the tx). EVM: authorization.from.
+    let candidates: { address: string; signature?: string }[];
     let lookupId = paymentId;
     if (isEvmNetwork(network)) {
       const check = await checkEvmSigner(p, paymentId, requirement);
       if (!check.ok) return refused(check.detail);
-      candidates = [check.payer];
+      candidates = [{ address: check.payer }];
       lookupId = paymentId.toLowerCase();
     } else if (isSolanaNetwork(network)) {
-      candidates = solanaPayerSignatures(p);
+      candidates = solanaPayerSigners(p);
       if (candidates.length === 0) return refused("no valid payer signature in transaction");
     } else {
       return refused(`unsupported network ${network}`);
     }
 
-    // 2. Record path.
+    // 2. Record path. record.payer is the buyer's address (0.2.0) or, for records written by 0.1.x,
+    //    the buyer's Solana signature: then the address is the one that made that signature.
     const record = await store.get(lookupId);
     if (record) {
       if (record.network !== network || record.resource !== resource) return refused("record is for another resource");
-      if (!candidates.includes(record.payer)) return refused("payer does not match record");
+      const buyer = isEvmNetwork(network)
+        ? candidates.find((c) => c.address.toLowerCase() === record.payer.toLowerCase())
+        : candidates.find((c) => c.address === record.payer || c.signature === record.payer);
+      if (!buyer) return refused("payer does not match record");
       if (isExpired(new Date(record.issued_at))) return expired();
+      if (!(await proofSignedBy(buyer.address))) return refused("proof_signer_mismatch");
       const body = new Uint8Array(Buffer.from(record.body, "base64"));
       return refetchOk(body, record.content_type, record.payment_id, network, resource);
     }
@@ -288,14 +311,15 @@ export function createReceiptSeller(opts: ReceiptSellerOptions): ReceiptSeller {
         const r = await chain.findPayment({
           network,
           payment_id: lookupId,
-          payer: c,
+          // Solana: the buyer's signature must appear in the settled tx. EVM: the authorizer address.
+          payer: c.signature ?? c.address,
           payTo: requirement.payTo,
           asset: requirement.asset,
           amount: requirement.amount,
         });
         if (r.settled) {
           found = r;
-          payer = c;
+          payer = c.address;
           break;
         }
       }
@@ -304,6 +328,7 @@ export function createReceiptSeller(opts: ReceiptSellerOptions): ReceiptSeller {
       return jsonResponse(503, { error: "refetch_unavailable" });
     }
     if (!found) return refused("payment not found on chain");
+    if (!(await proofSignedBy(payer))) return refused("proof_signer_mismatch");
     const anchor = found.at ?? now();
     if (isExpired(anchor)) return expired();
 
@@ -347,7 +372,7 @@ export function createReceiptSeller(opts: ReceiptSellerOptions): ReceiptSeller {
           ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}),
         })),
       ];
-      return { keys, refetch_window_s: refetchWindowS, refetch_header: REFETCH_HEADER };
+      return { keys, refetch_window_s: refetchWindowS, refetch_header: REFETCH_HEADER, refetch_proof_header: REFETCH_PROOF_HEADER };
     },
     issueReceipt,
     prepareFirstDelivery,
