@@ -1,4 +1,4 @@
-import { RECEIPT_HEADER, REFETCH_HEADER } from "@x402jp/delivery-receipt-verify";
+import { RECEIPT_HEADER, REFETCH_HEADER, REFETCH_PROOF_HEADER } from "@x402jp/delivery-receipt-verify";
 import type { ReceiptSeller } from "./core.js";
 import { EXPOSE_HEADERS } from "./core.js";
 import { PAYMENT_HEADERS, PAYMENT_RESPONSE_HEADERS, decodeSettleResponse, pickHeader } from "./payment.js";
@@ -35,7 +35,7 @@ export function toWebResponse(r: SellerResponse): Response {
 /** Copy of `req` without the payment / refetch headers, for calling the real handler. */
 async function stripPayment(req: Request): Promise<Request> {
   const headers = new Headers(req.headers);
-  for (const h of [...PAYMENT_HEADERS, REFETCH_HEADER]) headers.delete(h);
+  for (const h of [...PAYMENT_HEADERS, REFETCH_HEADER, REFETCH_PROOF_HEADER]) headers.delete(h);
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
   return new Request(req.url, { method: req.method, headers, body: hasBody ? await req.arrayBuffer() : undefined });
 }
@@ -53,6 +53,7 @@ export function withDeliveryReceipts(seller: ReceiptSeller, opts: WithDeliveryRe
       const out = await seller.handleRefetch({
         paymentHeader,
         paymentId: refetchId,
+        proof: req.headers.get(REFETCH_PROOF_HEADER),
         resource: opts.resource,
         requirement: opts.requirement,
         generate: async () => {

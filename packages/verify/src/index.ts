@@ -18,6 +18,16 @@ export const RECEIPT_VERSION = 1 as const;
 export const RECEIPT_HEADER = "X-Delivery-Receipt";
 /** Request header a buyer sets (with the payment_id) to ask for a refetch. */
 export const REFETCH_HEADER = "X-Payment-Refetch";
+/**
+ * Request header a buyer sets on every refetch: base64url JSON `{ "ts": <unix seconds>, "sig": "<signature>" }`.
+ * The signature is made with the paying wallet's key over refetchProofMessage(), so only the buyer can
+ * produce it: unlike the payment header, it never appears on chain.
+ */
+export const REFETCH_PROOF_HEADER = "X-Payment-Refetch-Proof";
+/** First line of the signed proof message. */
+export const REFETCH_PROOF_VERSION = "x402-refetch-v1";
+/** A proof's ts must be within this many seconds of the seller's clock. */
+export const REFETCH_PROOF_MAX_SKEW_S = 300;
 /** Path of the seller's public key document. */
 export const WELL_KNOWN_PATH = "/.well-known/x402-receipt.json";
 /** Minimum refetch window a seller may advertise (24h). */
@@ -68,6 +78,8 @@ export interface WellKnown {
   keys: WellKnownKey[];
   refetch_window_s: number;
   refetch_header: string;
+  /** Present from 0.2.0: the header carrying the refetch proof (REFETCH_PROOF_HEADER). */
+  refetch_proof_header?: string;
 }
 
 export type VerifyFailureReason =
@@ -113,6 +125,42 @@ export interface RefetchInput {
   headers?: Record<string, string>;
   /** Additionally require receipt.resource to equal this value. */
   expectResource?: string;
+  /**
+   * Signs the refetch proof message with the key of the wallet that paid (required from 0.2.0).
+   * Solana: an Ed25519 message signature (e.g. Phantom signMessage), returned as base58.
+   * EVM: an EIP-191 personal_sign signature, returned as 0x-hex.
+   */
+  signProof: (message: Uint8Array) => Promise<string>;
+  /**
+   * The resource URL the seller records and puts in receipts (receipt.resource), signed into the proof.
+   * Default: expectResource, else url. Sellers usually record it without the query string.
+   */
+  resource?: string;
+  /** Clock for the proof timestamp (tests). Default: Date.now. */
+  now?: () => number;
+}
+
+/** The exact bytes a buyer signs for a refetch: four lines joined by "\n", UTF-8. */
+export function refetchProofMessage(input: { paymentId: string; resource: string; ts: number }): Uint8Array {
+  const text = [REFETCH_PROOF_VERSION, input.paymentId, input.resource, String(input.ts)].join("\n");
+  return new Uint8Array(Buffer.from(text, "utf8"));
+}
+
+/** Value of the X-Payment-Refetch-Proof header. */
+export function encodeRefetchProof(proof: { ts: number; sig: string }): string {
+  return Buffer.from(JSON.stringify({ ts: proof.ts, sig: proof.sig })).toString("base64url");
+}
+
+/** Parses X-Payment-Refetch-Proof; null when it is not base64url JSON with an integer ts and a string sig. */
+export function decodeRefetchProof(value: string | null | undefined): { ts: number; sig: string } | null {
+  if (!value || !B64URL_RE.test(value.trim())) return null;
+  try {
+    const j = JSON.parse(Buffer.from(value.trim(), "base64url").toString("utf8"));
+    if (!j || typeof j !== "object" || !Number.isSafeInteger(j.ts) || typeof j.sig !== "string" || !j.sig) return null;
+    return { ts: j.ts, sig: j.sig };
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -315,10 +363,22 @@ function samePaymentId(a: string, b: string): boolean {
  */
 export async function refetch(input: RefetchInput): Promise<RefetchResult> {
   const f = input.fetch ?? (globalThis.fetch as FetchLike);
+  if (typeof input.signProof !== "function") {
+    return { ok: false, reason: "refetch_refused", detail: "signProof is required: sellers refuse refetches without X-Payment-Refetch-Proof" };
+  }
+  const ts = Math.floor((input.now ?? Date.now)() / 1000);
+  let sig: string;
+  try {
+    const resource = input.resource ?? input.expectResource ?? input.url;
+    sig = await input.signProof(refetchProofMessage({ paymentId: input.paymentId, resource, ts }));
+  } catch (e) {
+    return { ok: false, reason: "refetch_refused", detail: `signProof failed: ${(e as Error).message}` };
+  }
   const headers: Record<string, string> = {
     ...(input.headers ?? {}),
     ...input.paymentHeaders,
     [REFETCH_HEADER]: input.paymentId,
+    [REFETCH_PROOF_HEADER]: encodeRefetchProof({ ts, sig }),
   };
   let res: Response;
   try {

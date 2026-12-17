@@ -17,7 +17,10 @@ export interface DeliveryRecord {
   payment_id: string;
   network: string;
   resource: string;
-  /** Solana: the payer's own tx signature (base58). EVM: authorization.from (lowercase). */
+  /**
+   * The buyer's address: Solana base58 address, EVM authorization.from (lowercase).
+   * Records written by 0.1.x hold the buyer's Solana tx signature instead; refetch still accepts them.
+   */
   payer: string;
   /** base64 of the exact body bytes. */
   body: string;

@@ -1,6 +1,6 @@
 import { verify as cryptoVerify, createPublicKey } from "node:crypto";
-import { getAddressEncoder, getBase58Decoder, getBase64Encoder, getTransactionDecoder, type Address } from "@solana/kit";
-import { recoverTypedDataAddress, type Hex } from "viem";
+import { getAddressEncoder, getBase58Decoder, getBase58Encoder, getBase64Encoder, getTransactionDecoder, type Address } from "@solana/kit";
+import { recoverMessageAddress, recoverTypedDataAddress, type Hex } from "viem";
 import type { PaymentRequirement, SettleResponse } from "./types.js";
 
 export const SOLANA_MAINNET = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
@@ -182,5 +182,65 @@ export function solanaPayerSignatures(p: PaymentPayload): string[] {
     return out;
   } catch {
     return [];
+  }
+}
+
+/**
+ * The buyer-side signers of a Solana payment: every signature present in the wire transaction except
+ * the fee payer's (the first signer slot, which the facilitator fills when it settles), each verified
+ * against the message bytes. Returns [] when any present signature is invalid.
+ */
+export function solanaPayerSigners(p: PaymentPayload): { address: string; signature: string }[] {
+  const txB64 = (p.payload as { transaction?: unknown } | undefined)?.transaction;
+  if (typeof txB64 !== "string") return [];
+  try {
+    const tx = getTransactionDecoder().decode(getBase64Encoder().encode(txB64));
+    const out: { address: string; signature: string }[] = [];
+    const addrEnc = getAddressEncoder();
+    const b58 = getBase58Decoder();
+    const entries = Object.entries(tx.signatures);
+    for (const [i, [addr, sig]] of entries.entries()) {
+      if (!sig || sig.every((b) => b === 0)) continue;
+      const pub = createPublicKey({
+        key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(addrEnc.encode(addr as Address)).toString("base64url") },
+        format: "jwk",
+      });
+      if (!cryptoVerify(null, new Uint8Array(tx.messageBytes), pub, new Uint8Array(sig))) return [];
+      if (i === 0) continue; // fee payer
+      out.push({ address: addr, signature: b58.decode(sig) });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Refetch proof (X-Payment-Refetch-Proof)
+// ---------------------------------------------------------------------------
+
+/** Ed25519 signature (base58) by a Solana address over `message`. */
+export function verifySolanaMessage(address: string, message: Uint8Array, sigBase58: string): boolean {
+  try {
+    const sig = getBase58Encoder().encode(sigBase58);
+    if (sig.length !== 64) return false;
+    const pub = createPublicKey({
+      key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(getAddressEncoder().encode(address as Address)).toString("base64url") },
+      format: "jwk",
+    });
+    return cryptoVerify(null, message, pub, new Uint8Array(sig));
+  } catch {
+    return false;
+  }
+}
+
+/** EIP-191 personal_sign signature (0x-hex) that recovers to `address`. */
+export async function verifyEvmMessage(address: string, message: Uint8Array, sigHex: string): Promise<boolean> {
+  if (!/^0x[0-9a-fA-F]+$/.test(sigHex)) return false;
+  try {
+    const recovered = await recoverMessageAddress({ message: { raw: message }, signature: sigHex as Hex });
+    return recovered.toLowerCase() === address.toLowerCase();
+  } catch {
+    return false;
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@x402jp/delivery-receipt-seller",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Seller-side x402 Delivery Receipts: sign receipts for paid responses and serve refetches without re-settling.",
   "type": "module",
   "license": "MIT",
@@ -20,7 +20,7 @@
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "@x402jp/delivery-receipt-verify": "^0.1.1",
+    "@x402jp/delivery-receipt-verify": "^0.2.0",
     "@solana/kit": "^8.6.0",
     "viem": "^2.57.13"
   },

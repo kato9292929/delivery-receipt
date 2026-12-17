@@ -101,7 +101,7 @@ for (const style of ["settle-before-next", "settle-after-handler"] as const) {
       assert.equal(v.ok, true, JSON.stringify(v));
       assert.equal(s.counters.settle, 1);
 
-      const again = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId: nonce });
+      const again = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": header }, paymentId: nonce, signProof: (m) => buyer.signMessage({ message: { raw: m } }) });
       assert.equal(again.ok, true);
       assert.equal(again.ok && again.receipt.delivery, "refetch");
       assert.equal(s.counters.settle, 1, "refetch never reaches the gate");
@@ -111,7 +111,7 @@ for (const style of ["settle-before-next", "settle-after-handler"] as const) {
       const b2 = newBuyer();
       const p2 = await evmPaymentHeader(b2);
       s.chain.settle(p2.nonce, b2.address);
-      const r2 = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": p2.header }, paymentId: p2.nonce });
+      const r2 = await refetch({ url: s.url, paymentHeaders: { "PAYMENT-SIGNATURE": p2.header }, paymentId: p2.nonce, signProof: (m) => b2.signMessage({ message: { raw: m } }) });
       assert.equal(r2.ok, true);
       assert.equal(s.counters.handler, 2);
 

@@ -1,6 +1,7 @@
-import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
 import { getBase58Decoder } from "@solana/kit";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
+import { encodeRefetchProof, refetchProofMessage } from "@x402jp/delivery-receipt-verify";
 import type { ChainVerifier, FindPaymentInput, FindPaymentResult, PaymentRequirement } from "../src/index.ts";
 
 export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -92,7 +93,15 @@ function edKey() {
  * facilitator signs later), buyer signature present. Returns the x402 SVM
  * payment header and the buyer's base58 signature.
  */
-export function solanaPaymentHeader(): { header: string; payerSig: string; buyer: string } {
+export function solanaPaymentHeader(): {
+  header: string;
+  payerSig: string;
+  buyer: string;
+  /** The buyer's Ed25519 private key (for refetch proofs). */
+  buyerKey: KeyObject;
+  /** The same payment as it looks once confirmed on chain: the fee payer has signed too. */
+  confirmedHeader: string;
+} {
   const feePayer = edKey();
   const buyer = edKey();
   const program = randomBytes(32);
@@ -112,7 +121,14 @@ export function solanaPaymentHeader(): { header: string; payerSig: string; buyer
     accepted: { scheme: "exact", ...solanaRequirement },
     payload: { transaction: wire.toString("base64") },
   });
-  return { header, payerSig: b58.decode(buyerSig), buyer: buyer.address };
+  const feePayerSig = sign(null, message, feePayer.privateKey);
+  const confirmedWire = Buffer.concat([Buffer.from([2]), feePayerSig, buyerSig, message]);
+  const confirmedHeader = b64json({
+    x402Version: 2,
+    accepted: { scheme: "exact", ...solanaRequirement },
+    payload: { transaction: confirmedWire.toString("base64") },
+  });
+  return { header, payerSig: b58.decode(buyerSig), buyer: buyer.address, buyerKey: buyer.privateKey, confirmedHeader };
 }
 
 /** A fake base58 tx signature (what the facilitator would return as `transaction`). */
@@ -145,3 +161,17 @@ export function clock(start = new Date("2026-10-20T00:00:00.000Z")) {
     },
   };
 }
+
+/** X-Payment-Refetch-Proof from an EVM account (EIP-191 personal_sign). */
+export async function evmProof(account: PrivateKeyAccount, paymentId: string, ts: number, resource = RESOURCE): Promise<string> {
+  const sig = await account.signMessage({ message: { raw: refetchProofMessage({ paymentId, resource, ts }) } });
+  return encodeRefetchProof({ ts, sig });
+}
+
+/** X-Payment-Refetch-Proof from a Solana key (Ed25519 message signature, base58). */
+export function solanaProof(key: KeyObject, paymentId: string, ts: number, resource = RESOURCE): string {
+  const sig = sign(null, Buffer.from(refetchProofMessage({ paymentId, resource, ts })), key);
+  return encodeRefetchProof({ ts, sig: b58.decode(sig) });
+}
+
+export const unix = (d: Date): number => Math.floor(d.getTime() / 1000);
