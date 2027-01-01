@@ -2,8 +2,9 @@ name: publish (npm)
 # Publishes @x402jp/delivery-receipt-verify and -seller from main: any package whose version in
 # package.json is not on npm yet is published (verify first: seller depends on it). Bump the
 # version in a PR; merging it publishes. Tags v* also run it.
-# Published through npm Trusted Publishing (GitHub Actions OIDC): no token. Each package must
-# list this repository and publish.yml as its Trusted Publisher on npmjs.com.
+# Published with the repository secret NPM_TOKEN (an npm token of the @x402jp org). npm tries Trusted
+# Publishing (OIDC) first, so once the packages list publish.yml as a Trusted Publisher on npmjs.com
+# the token is no longer needed.
 on:
   push:
     branches: [main]
@@ -39,3 +40,5 @@ jobs:
               npm publish -w "$p" --access public
             fi
           done
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
